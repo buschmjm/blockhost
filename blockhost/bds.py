@@ -7,29 +7,49 @@ Minecraft EULA, and keeps worlds and settings across updates.
 from __future__ import annotations
 
 import collections
+import errno
+import http.client
 import json
+import logging
 import os
 import platform
 import re
+import shutil
+import socket
+import ssl
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
+import zlib
 from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
 
 LINKS_API = "https://net-secondary.web.minecraft-services.net/api/v1.0/download/links"
 EULA_URL = "https://www.minecraft.net/eula"
 PRIVACY_URL = "https://go.microsoft.com/fwlink/?LinkId=521839"
+DOWNLOAD_PAGE = "https://www.minecraft.net/en-us/download/server/bedrock"
 UA = "Mozilla/5.0 (compatible; Blockhost; +https://github.com/buschmjm/blockhost)"
+DOWNLOAD_TIMEOUT = 180
+RETRY_DELAYS = (2, 4)
+RETRY_HTTP = {408, 429, 500, 502, 503, 504}
+CHUNK_SIZE = 1 << 20
+MAX_EXTRACTED_SIZE = 2 << 30
+VERSION_FILE = "blockhost-version.txt"
+ARCHIVE_NAME = re.compile(r"bedrock-server-([0-9]+(?:\.[0-9]+)+)\.zip", re.ASCII)
+LOG = logging.getLogger(__name__)
 
 # Files and folders that belong to the user and survive an update.
 KEEP_ON_UPDATE = {
     "server.properties", "allowlist.json", "permissions.json", "worlds", "config",
     "development_behavior_packs", "development_resource_packs", "development_skin_packs",
-    "blockhost-version.txt",
+    VERSION_FILE,
 }
 IS_WINDOWS = sys.platform == "win32"
 EXE = "bedrock_server.exe" if IS_WINDOWS else "bedrock_server"
@@ -59,14 +79,13 @@ def latest_download(preview: bool = False) -> tuple[str, str]:
     for link in links:
         if link.get("downloadType") == want:
             url = link["downloadUrl"]
-            m = re.search(r"bedrock-server-([\d.]+)\.zip", url)
-            return (m.group(1) if m else "unknown"), url
-    raise RuntimeError(f"no {want} download offered by Mojang right now")
+            return archive_version(urlsplit(url).path.rsplit("/", 1)[-1]) or "unknown", url
+    raise InstallError("Version lookup", f"Minecraft is currently offering no {want} download")
 
 
 def installed_version(server_dir: str) -> str:
     try:
-        with open(os.path.join(server_dir, "blockhost-version.txt"), encoding="utf-8") as fh:
+        with open(os.path.join(server_dir, VERSION_FILE), encoding="utf-8") as fh:
             return fh.read().strip()
     except OSError:
         return ""
@@ -76,49 +95,253 @@ def is_installed(server_dir: str) -> bool:
     return os.path.isfile(os.path.join(server_dir, EXE))
 
 
-def install(server_dir: str, url: str, version: str, progress=lambda pct, msg: None) -> None:
-    """Download url and install into server_dir, preserving user data."""
-    os.makedirs(server_dir, exist_ok=True)
-    fd, tmp_zip = tempfile.mkstemp(suffix=".zip", dir=os.path.dirname(server_dir))
-    os.close(fd)
+class InstallError(RuntimeError):
+    def __init__(self, stage: str, message: str, *, rollback_failed: bool = False):
+        super().__init__(f"{stage}: {message}")
+        self.rollback_failed = rollback_failed
+
+
+def archive_version(filename: str) -> str | None:
+    match = ARCHIVE_NAME.fullmatch(filename)
+    return match[1] if match else None
+
+
+def _content_length(headers) -> int | None:
     try:
-        with _get(url, timeout=60) as resp, open(tmp_zip, "wb") as out:
-            total = int(resp.headers.get("Content-Length") or 0)
-            done = 0
-            while True:
-                chunk = resp.read(1 << 20)
-                if not chunk:
-                    break
-                out.write(chunk)
-                done += len(chunk)
-                if total:
-                    progress(int(done * 90 / total), f"downloading {done >> 20} of {total >> 20} MB")
-        progress(92, "unpacking")
-        fresh = not os.path.isfile(os.path.join(server_dir, "server.properties"))
-        with zipfile.ZipFile(tmp_zip) as zf:
-            for member in zf.infolist():
-                top = member.filename.split("/", 1)[0]
-                if not fresh and top in KEEP_ON_UPDATE:
-                    continue
-                target = os.path.realpath(os.path.join(server_dir, member.filename))
-                if not target.startswith(os.path.realpath(server_dir) + os.sep):
-                    continue  # zip-slip guard
-                zf.extract(member, server_dir)
-        exe = os.path.join(server_dir, EXE)
-        if not IS_WINDOWS and os.path.isfile(exe):
-            os.chmod(exe, 0o755)
-        if fresh:
-            props = Properties(server_dir)
-            props.update({"level-name": LEVEL_NAME, "server-name": "Blockhost server",
-                          "content-log-console-output-enabled": "true", "allow-list": "false"})
-        with open(os.path.join(server_dir, "blockhost-version.txt"), "w", encoding="utf-8") as fh:
-            fh.write(version)
-        progress(100, "installed")
+        length = int(headers.get("Content-Length", ""))
+    except (TypeError, ValueError):
+        return None
+    return length if length >= 0 else None
+
+
+def network_error(exc: Exception) -> tuple[bool, str]:
+    """Classify transport errors without passing URLs or upstream messages through."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in RETRY_HTTP, f"HTTP {exc.code}"
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, TimeoutError):
+        return True, "the connection or read timed out"
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return False, "the server certificate could not be verified"
+    if isinstance(reason, ssl.SSLEOFError):
+        return True, "the TLS connection closed before the response was complete"
+    if isinstance(reason, ssl.SSLError):
+        return False, f"TLS error ({type(reason).__name__})"
+    if isinstance(reason, socket.gaierror):
+        return reason.errno == socket.EAI_AGAIN, "the download host could not be resolved"
+    if isinstance(reason, http.client.IncompleteRead):
+        return True, "the response ended before the complete ZIP arrived"
+    temporary = {errno.ENETDOWN, errno.ENETUNREACH, errno.ENETRESET, errno.EHOSTUNREACH, errno.ETIMEDOUT}
+    retry = isinstance(reason, ConnectionError) or (isinstance(reason, OSError) and reason.errno in temporary)
+    return retry, f"connection failed ({type(reason).__name__})"
+
+
+def _download_zip(path: Path, url: str, progress) -> None:
+    source = urlsplit(url)
+    attempts = len(RETRY_DELAYS) + 1
+    for attempt in range(1, attempts + 1):
+        label = f"Downloading ZIP (attempt {attempt}/{attempts})"
+        progress(0, label)
+        started = time.monotonic()
+        received, expected = 0, None
+        with path.open("wb") as out:
+            try:
+                response = _get(url, timeout=DOWNLOAD_TIMEOUT)
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                retry, message = network_error(exc)
+                error_type = type(exc).__name__
+            else:
+                with response:
+                    expected = _content_length(response.headers)
+                    while True:
+                        try:
+                            chunk = response.read(CHUNK_SIZE)
+                        except (OSError, http.client.HTTPException) as exc:
+                            retry, message = network_error(exc)
+                            error_type = type(exc).__name__
+                            break
+                        if not chunk:
+                            if expected is None or received == expected:
+                                return
+                            retry = received < expected
+                            message = f"received {received} of {expected} expected bytes"
+                            error_type = "ContentLengthMismatch"
+                            break
+                        out.write(chunk)
+                        received += len(chunk)
+                        pct = min(90, received * 90 // expected) if expected else 0
+                        progress(pct, f"{label} · {received / CHUNK_SIZE:.1f} MiB received")
+        LOG.warning("Bedrock ZIP download host=%r path=%r attempt=%d/%d elapsed=%.1fs received=%d expected=%s error=%s: %s",
+                    source.hostname, source.path, attempt, attempts, time.monotonic() - started, received,
+                    expected if expected is not None else "unknown", error_type, message)
+        if not retry or attempt == attempts:
+            raise InstallError("ZIP download", f"{message} after {attempt} of {attempts} attempts")
+        delay = RETRY_DELAYS[attempt - 1]
+        progress(0, f"ZIP download interrupted. Retrying in {delay}s (attempt {attempt + 1}/{attempts})")
+        time.sleep(delay)
+
+
+def _member_path(member: zipfile.ZipInfo) -> tuple[str, ...]:
+    parts = tuple(member.filename.removesuffix("/").split("/"))
+    mode = stat.S_IFMT(member.external_attr >> 16)
+    if (member.orig_filename != member.filename or mode not in (0, stat.S_IFREG, stat.S_IFDIR)
+            or (member.is_dir() and member.file_size)):
+        raise InstallError("ZIP validation", "the archive contains an unsafe file entry")
+    for part in parts:
+        if (part in ("", ".", "..") or part.rstrip(" .") != part
+                or any(ch in '\\:<>|*?"' or ord(ch) < 32 for ch in part)
+                or (IS_WINDOWS and part.split(".", 1)[0].rstrip(" ").upper() in _WINDOWS_DEVICES)):
+            raise InstallError("ZIP validation", "the archive contains an unsafe path")
+    return parts
+
+
+_WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
+    device + number for device in ("COM", "LPT") for number in "123456789¹²³"
+}
+
+
+def _stage_zip(archive: str | Path, staged: Path) -> None:
+    try:
+        with zipfile.ZipFile(archive) as zf:
+            members = zf.infolist()
+            if sum(member.file_size for member in members) > MAX_EXTRACTED_SIZE:
+                raise InstallError("ZIP validation", "the uncompressed archive is too large")
+            seen = set()
+            windows_paths: dict[str, str] = {}
+            for member in members:
+                parts = _member_path(member)
+                relative = "/".join(parts)
+                key = relative.casefold() if IS_WINDOWS else relative
+                if key in seen:
+                    raise InstallError("ZIP validation", "the archive contains duplicate paths")
+                seen.add(key)
+                if IS_WINDOWS:
+                    for index in range(1, len(parts) + 1):
+                        prefix = "/".join(parts[:index])
+                        if windows_paths.setdefault(prefix.casefold(), prefix) != prefix:
+                            raise InstallError("ZIP validation", "the archive contains conflicting Windows paths")
+                if parts[0].casefold() in {VERSION_FILE, "blockhost-server.pid"}:
+                    raise InstallError("ZIP validation", "the archive contains a Blockhost state file")
+                target = staged.joinpath(*parts)
+                if member.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(member) as src, target.open("xb") as dest:
+                        shutil.copyfileobj(src, dest, CHUNK_SIZE)
+    except InstallError:
+        raise
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, ValueError) as exc:
+        raise InstallError("ZIP validation", "invalid, corrupt, or unsupported Bedrock ZIP") from exc
+    except (FileExistsError, NotADirectoryError, IsADirectoryError) as exc:
+        raise InstallError("ZIP validation", "the archive contains conflicting file and directory paths") from exc
+    if EXE not in seen or not (staged / EXE).is_file() or not (staged / EXE).stat().st_size:
+        raise InstallError("ZIP validation", f"expected {EXE} at the root of the archive for this platform")
+    if "server.properties" not in seen or not (staged / "server.properties").is_file():
+        raise InstallError("ZIP validation", "expected server.properties at the root of the archive")
+
+
+def _apply_staged(staged: Path, server: Path, fresh: bool) -> None:
+    """Overlay the staged files and keep overwritten files until the commit succeeds."""
+    protected = KEEP_ON_UPDATE - {VERSION_FILE}
+    if fresh:
+        protected = {name for name in protected if (server / name).exists()}
+    backup = Path(tempfile.mkdtemp(prefix=".blockhost-backup-", dir=server.parent))
+    changes: list[tuple[Path, Path | None]] = []
+    created_dirs: list[Path] = []
+    keep_backup = False
+    try:
+        # Parents first, then the root executable and version marker after the rest of the payload.
+        entries = sorted(staged.rglob("*"))
+        tail = [staged / EXE, staged / VERSION_FILE]
+        for src in [path for path in entries if path not in tail] + tail:
+            rel = src.relative_to(staged)
+            top = rel.parts[0].casefold() if IS_WINDOWS else rel.parts[0]
+            if top in protected:
+                continue
+            dest = server / rel
+            # Never follow symlinks or Windows junctions already present in the live directory.
+            if (dest.is_symlink() or dest.resolve() != dest or getattr(dest, "is_junction", lambda: False)()):
+                raise OSError("a destination points outside its staged path")
+            if src.is_dir():
+                if not dest.is_dir():
+                    dest.mkdir()
+                    created_dirs.append(dest)
+                continue
+            prior = None
+            if dest.exists():
+                if not dest.is_file():
+                    raise OSError("a destination is not a regular file")
+                prior = backup / rel
+                prior.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(dest, prior)
+            changes.append((dest, prior))
+            os.replace(src, dest)
+    except (OSError, RuntimeError) as exc:
+        for dest, prior in reversed(changes):
+            try:
+                if prior is None:
+                    dest.unlink(missing_ok=True)
+                else:
+                    os.replace(prior, dest)
+            except OSError:
+                keep_backup = True
+                LOG.exception("Could not restore Bedrock installation file %s", dest)
+        for dest in reversed(created_dirs):
+            try:
+                dest.rmdir()
+            except OSError:
+                LOG.warning("Could not remove an empty Bedrock installation directory: %s", dest)
+        if keep_backup:
+            LOG.error("Bedrock install recovery files are in %s", backup)
+            raise InstallError("Installation", "could not restore all previous files. Check Blockhost's console for recovery files.",
+                               rollback_failed=True) from exc
+        LOG.warning("Could not apply staged Bedrock files: %s", exc)
+        raise InstallError("Installation", "could not write the Bedrock server files. Check disk space and permissions.") from exc
     finally:
-        try:
-            os.unlink(tmp_zip)
-        except OSError:
-            pass
+        if not keep_backup:
+            shutil.rmtree(backup, ignore_errors=True)
+
+
+def install_zip(server_dir: str, archive: str | Path, version: str, progress=lambda pct, msg: None, *, before_apply=None) -> None:
+    """Validate and install a local archive without changing live files until it is fully staged."""
+    server = Path(server_dir).resolve()
+    try:
+        server.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".blockhost-stage-", dir=server.parent, ignore_cleanup_errors=True) as directory:
+            staged = Path(directory)
+            progress(92, "Validating and unpacking Bedrock ZIP")
+            _stage_zip(archive, staged)
+            if not IS_WINDOWS:
+                (staged / EXE).chmod(0o755)
+            fresh = not (server / "server.properties").is_file()
+            if fresh:
+                Properties(directory).update({"level-name": LEVEL_NAME, "server-name": "Blockhost server",
+                                              "content-log-console-output-enabled": "true", "allow-list": "false"})
+            (staged / VERSION_FILE).write_text(version, encoding="utf-8")
+            if before_apply is not None:
+                before_apply()
+            progress(97, "Installing Bedrock server files")
+            server.mkdir(exist_ok=True)
+            _apply_staged(staged, server, fresh)
+            progress(100, "Bedrock files installed")
+    except (OSError, UnicodeError) as exc:
+        raise InstallError("Installation", "could not prepare or write the Bedrock server files. Check disk space and permissions.") from exc
+
+
+def install(server_dir: str, url: str, version: str, progress=lambda pct, msg: None, *, before_apply=None) -> None:
+    """Download the official ZIP, then use the same installer as a manual import."""
+    parent = Path(server_dir).resolve().parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".blockhost-download-", dir=parent, ignore_cleanup_errors=True) as directory:
+            archive = Path(directory) / "server.zip"
+            _download_zip(archive, url, progress)
+            install_zip(server_dir, archive, version, progress, before_apply=before_apply)
+    except OSError as exc:
+        raise InstallError("ZIP download", "could not write the temporary ZIP. Check disk space and permissions.") from exc
 
 
 # ------------------------------------------------------------ properties ---

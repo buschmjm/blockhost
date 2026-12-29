@@ -136,8 +136,8 @@
   <span class="pill"><span class="dot" id="srvdot"></span><span id="srvtext">checking…</span></span>
   <span class="row" style="margin-left:auto; gap:0.4rem">
     <button class="btn" id="updateBtn" style="display:none" onclick="updateServer()">Update available</button>
-    <button class="btn" id="powerBtn" onclick="togglePower()">Stop server</button>
-    <button class="btn" id="restartBtn" onclick="restartServer()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6"/></svg>Restart</button>
+    <button class="btn" id="powerBtn" onclick="togglePower()" disabled>Start server</button>
+    <button class="btn" id="restartBtn" onclick="restartServer()" disabled><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6"/></svg>Restart</button>
     <button class="btn" title="Account" onclick="openAccount()">Account</button>
   </span>
 </header>
@@ -161,11 +161,19 @@
 </div>
 
 <div id="installCard" class="card" style="display:none">
-  <h3>Download the Bedrock server</h3>
-  <p class="hint">Blockhost runs Mojang's official <strong>Minecraft Bedrock Dedicated Server</strong>. It isn't included with Blockhost, so it's downloaded from minecraft.net (about 100 MB).</p>
+  <h3>Install the Bedrock server</h3>
+  <p class="hint">Blockhost downloads the official Minecraft Bedrock Dedicated Server (about 100 MB).</p>
   <p class="hint" id="installUnsupported" style="color:#e89b94; display:none"></p>
   <label class="rule" style="margin:0.6rem 0"><input type="checkbox" id="eulaBox" /> <span>I agree to the <a id="eulaLink" target="_blank" rel="noopener">Minecraft End User License Agreement</a> and <a id="privacyLink" target="_blank" rel="noopener">Privacy Policy</a>.</span></label>
   <button class="btn primary" id="installBtn" onclick="installServer()">Download and start the server</button>
+  <div style="margin-top:1rem">
+    <p class="hint">For manual installation, <a id="bedrockDownload" target="_blank" rel="noopener">download the official ZIP</a> for this server's operating system. Keep the original file name.</p>
+    <div class="row">
+      <input type="file" id="serverZip" accept=".zip" aria-label="Official Bedrock server ZIP" />
+      <button class="btn" id="importServerBtn" onclick="importServerZip()" disabled>Import server ZIP</button>
+    </div>
+  </div>
+  <p class="hint" id="installMsg" role="status" hidden></p>
 </div>
 
 <dialog id="acctDlg">
@@ -472,6 +480,7 @@ const IC = {
   search: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>',
 };
 let opWasRunning = false, dlgResolve = null, LAST = null, INSTALL = null, STARTED = false;
+let installRequestPending = false;
 let DASH = null, WORLD = null, consoleHistory = [], consoleIdx = 0, showOld = false;
 
 function showBar(text, cls) {
@@ -516,7 +525,10 @@ async function refresh() {
     return;
   }
   if (!s || !s.server) return;
+  const installedOrStarted = s.server.installed && !s.op.running && LAST &&
+    (!LAST.server.installed || s.server.ready !== LAST.server.ready || (LAST.op.running && isInstallOp(s.op)));
   LAST = s;
+  if (installedOrStarted) loadDash();
   const sections = { status: renderStatus, worlds: renderWorlds, packs: renderPacks, players: renderPlayers };
   for (const [name, fn] of Object.entries(sections)) {
     try { fn(s); } catch (e) {
@@ -537,6 +549,7 @@ function renderStatus(s) {
   pb.disabled = s.op.running || !s.server.installed;
   pb.textContent = s.server.want ? "Stop server" : "Start server";
   pb.className = "btn" + (s.server.want ? "" : " primary");
+  renderInstallControls();
 
   const bar = $("opbar");
   if (s.op.running) {
@@ -544,12 +557,15 @@ function renderStatus(s) {
     bar.style.display = "block"; bar.className = "";
     bar.innerHTML = '<span class="spin"></span>' + esc(s.op.kind) + ": " + esc(s.op.step) + "…";
   } else if (s.op.error) {
+    if (opWasRunning) checkInstall();
+    opWasRunning = false;
     bar.style.display = "block"; bar.className = "err";
     bar.textContent = s.op.kind + " failed: " + s.op.error;
   } else if (opWasRunning) {
+    opWasRunning = false;
     checkInstall();
     bar.style.display = "block"; bar.className = "ok"; bar.textContent = "Done";
-    setTimeout(() => { bar.style.display = "none"; opWasRunning = false; }, 4000);
+    setTimeout(() => { if (bar.className === "ok") bar.style.display = "none"; }, 4000);
   }
 }
 
@@ -1654,26 +1670,99 @@ async function changePw() {
   }
 }
 async function checkInstall() {
-  try { INSTALL = await apiJson("api/install"); } catch { return; }
+  let state;
+  try { state = await apiJson("api/install"); } catch { return; }
+  if (!INSTALL || (state.eula_accepted && !INSTALL.eula_accepted)) $("eulaBox").checked = state.eula_accepted;
+  INSTALL = state;
   const need = !INSTALL.installed;
   $("installCard").style.display = need ? "" : "none";
   document.querySelectorAll("nav, .tab").forEach(el => el.style.display = need ? "none" : "");
   if (!need) document.querySelectorAll(".tab").forEach(el => el.style.display = "");
   $("eulaLink").href = INSTALL.eula_url; $("privacyLink").href = INSTALL.privacy_url;
-  $("eulaBox").checked = INSTALL.eula_accepted;
+  $("bedrockDownload").href = INSTALL.download_url;
   $("installUnsupported").style.display = INSTALL.unsupported ? "" : "none";
   $("installUnsupported").textContent = INSTALL.unsupported || "";
-  $("installBtn").disabled = !!INSTALL.unsupported;
-  const upd = INSTALL.installed && INSTALL.latest && INSTALL.version && INSTALL.latest !== INSTALL.version;
+  renderInstallControls();
+  const upd = INSTALL.installed && !INSTALL.latest_error && INSTALL.latest && INSTALL.latest !== "unknown"
+    && INSTALL.version && INSTALL.latest !== INSTALL.version;
   $("updateBtn").style.display = upd ? "" : "none";
   $("updateBtn").textContent = upd ? `Update to ${INSTALL.latest}` : "";
 }
-async function installServer() {
-  if (!$("eulaBox").checked) { showBar("Tick the box to accept the Minecraft EULA first.", "err"); return; }
-  await post("server/install", { accept_eula: true });
+function isInstallOp(op) {
+  return ["install server", "update server", "import server ZIP"].includes(op.kind);
 }
+function renderInstallControls() {
+  const busy = installRequestPending || !!LAST?.op.running;
+  const disabled = !INSTALL || !!INSTALL.unsupported || busy;
+  $("installBtn").disabled = disabled;
+  $("eulaBox").disabled = disabled;
+  $("serverZip").disabled = disabled;
+  $("importServerBtn").disabled = disabled || $("serverZip").files.length === 0;
+  $("updateBtn").disabled = busy;
+}
+$("serverZip").onchange = renderInstallControls;
+
+function installMessage(text, error = false) {
+  const message = $("installMsg");
+  message.textContent = text;
+  message.hidden = !text;
+  message.style.color = error ? "#fca5a5" : "";
+}
+
+async function installServer() {
+  if (!$("eulaBox").checked) { installMessage("Tick the box to accept the Minecraft EULA first.", true); return; }
+  installRequestPending = true;
+  renderInstallControls();
+  installMessage("");
+  try {
+    const resp = await fetch("server/install", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({accept_eula: true}),
+    });
+    if (!resp.ok) {
+      const body = await resp.json().catch(() => ({}));
+      throw new Error(body.error || "Could not start the Bedrock installation.");
+    }
+    await refresh();
+  } catch (error) {
+    installMessage(error.message, true);
+  } finally {
+    installRequestPending = false;
+    renderInstallControls();
+  }
+}
+
+function importServerZip() {
+  if (!$("eulaBox").checked) { installMessage("Tick the box to accept the Minecraft EULA first.", true); return; }
+  const file = $("serverZip").files[0];
+  if (!file) return;
+  installRequestPending = true;
+  renderInstallControls();
+  installMessage("Uploading Bedrock ZIP…");
+
+  const xhr = new XMLHttpRequest();
+  xhr.open("PUT", "server/install-zip?filename=" + encodeURIComponent(file.name));
+  xhr.setRequestHeader("Content-Type", "application/zip");
+  xhr.setRequestHeader("X-Blockhost-Accept-Eula", "true");
+  xhr.upload.onprogress = (event) => {
+    if (event.lengthComputable) installMessage(`Uploading Bedrock ZIP (${Math.round(event.loaded * 100 / event.total)}%)…`);
+  };
+  xhr.onload = () => {
+    let body = {};
+    try { body = JSON.parse(xhr.responseText); } catch {}
+    if (xhr.status === 200) installMessage("");
+    else installMessage(body.error || "Could not upload the Bedrock ZIP.", true);
+  };
+  xhr.onerror = () => installMessage("The ZIP upload lost its connection. Try again.", true);
+  xhr.onloadend = async () => {
+    await refresh();
+    installRequestPending = false;
+    renderInstallControls();
+  };
+  xhr.send(file);
+}
+
 async function updateServer() {
-  if (!(await ask("Update the Bedrock server?", `Stops the server, downloads ${INSTALL.latest} from minecraft.net and starts it again. Worlds and settings are kept.`, "Update"))) return;
+  if (!(await ask("Update the Bedrock server?", `Downloads ${INSTALL.latest} from minecraft.net and restarts the server to apply it. Worlds and settings are kept.`, "Update"))) return;
   post("server/update", {});
 }
 async function togglePower() {
@@ -1688,15 +1777,19 @@ async function boot() {
   $("gate").style.display = "none";
   document.querySelectorAll("header .row").forEach(el => el.style.display = "");
   await checkInstall();
-  refresh(); loadDash(); loadJoins();
+  refresh();
+  if (INSTALL?.installed) loadDash();
+  loadJoins();
   if (!STARTED) {
     STARTED = true;
-    setInterval(() => { if ($("gate").style.display === "none") refresh(); }, 4000);
-    setInterval(() => { if ($("gate").style.display === "none" && INSTALL && !INSTALL.installed) checkInstall(); }, 4000);
+    const installing = () => LAST?.op.running && isInstallOp(LAST.op);
+    setInterval(() => { if ($("gate").style.display === "none" && !installing()) refresh(); }, 4000);
+    setInterval(() => { if ($("gate").style.display === "none" && installing()) refresh(); }, 1000);
+    setInterval(() => { if ($("gate").style.display === "none" && (!INSTALL?.installed || INSTALL.latest_pending)) checkInstall(); }, 4000);
   }
 }
 boot();
-setInterval(() => { if (document.querySelector('[data-tab="worlds"]').classList.contains("active")) { loadDash(); loadJoins(); } }, 15000);
+setInterval(() => { if (INSTALL?.installed && document.querySelector('[data-tab="worlds"]').classList.contains("active")) { loadDash(); loadJoins(); } }, 15000);
 setInterval(() => { if (document.querySelector('[data-tab="activity"]').classList.contains("active")) loadLogs(); }, 8000);
 </script>
 </body>

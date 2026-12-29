@@ -4,10 +4,12 @@ Minecraft Bedrock Dedicated Server that Blockhost runs as a child process.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -27,6 +29,9 @@ from .config import Config
 LEVEL_NAME = bds.LEVEL_NAME
 ROLES = ("visitor", "member", "operator")
 MAX_UPLOAD = 8 * 1024**3
+MAX_SERVER_ZIP_UPLOAD = 512 << 20
+SERVER_ZIP_UPLOAD_TIMEOUT = 30
+LOG = logging.getLogger(__name__)
 
 # Set by configure(); module-level so the many helpers below can use them directly.
 CFG: Config = None  # type: ignore[assignment]
@@ -1536,12 +1541,15 @@ class Handler(BaseHTTPRequestHandler):
             return  # health checks and UI polling would drown the log
         sys.stderr.write("%s - %s\n" % (self.address_string(), msg))
 
-    def _json(self, code: int, payload: dict) -> None:
+    def _json(self, code: int, payload: dict, *, close: bool = False) -> None:
         body = json.dumps(payload).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
+        if close:
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
         self.wfile.write(body)
 
@@ -1599,8 +1607,15 @@ class Handler(BaseHTTPRequestHandler):
         self._get()
 
     def do_PUT(self) -> None:  # noqa: N802
+        server_zip = urlparse(self.path).path == "/server/install-zip"
         if not self._authed() or not self._csrf_ok():
-            self._json(401, {"error": "sign in required"})
+            self._json(401, {"error": "sign in required"}, close=server_zip)
+            return
+        if server_zip:
+            try:
+                self._put_server_zip()
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
             return
         self._put()
 
@@ -1645,15 +1660,24 @@ class Handler(BaseHTTPRequestHandler):
             self._login_ok(AUTH.new_session())
             return
         if path in ("/server/install", "/server/update"):
+            if path.endswith("update") and not bds.is_installed(SERVER_DATA):
+                self._json(409, {"error": "install the Bedrock server before updating"})
+                return
             if path == "/server/install" and data.get("accept_eula") is not True and not CFG.get("eula_accepted"):
                 self._json(400, {"error": "you must accept the Minecraft EULA to download the server"})
                 return
-            if data.get("accept_eula") is True:
-                CFG.set(eula_accepted=True)
             if not op_start("update server" if path.endswith("update") else "install server"):
                 self._json(409, {"error": "another operation is in progress"})
                 return
-            threading.Thread(target=run_install, daemon=True).start()
+            try:
+                if data.get("accept_eula") is True:
+                    CFG.set(eula_accepted=True)
+                threading.Thread(target=run_install, daemon=True).start()
+            except (OSError, RuntimeError):
+                LOG.exception("Could not start Bedrock installation")
+                op_finish("could not start installation. Check Blockhost's console.")
+                self._json(500, {"error": "could not start installation"})
+                return
             self._json(200, {"ok": True})
             return
         if path in ("/server/start", "/server/stop"):
@@ -1806,6 +1830,77 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     # ------------------------------------------------------------- PUT ----
+
+    def _put_server_zip(self) -> None:
+        filename = parse_qs(urlparse(self.path).query).get("filename", [""])[0]
+        version = bds.archive_version(filename)
+        if version is None:
+            self._json(400, {"error": "choose the original bedrock-server-<version>.zip from Minecraft"}, close=True)
+            return
+        unsupported = bds.platform_supported()
+        if unsupported:
+            self._json(400, {"error": unsupported}, close=True)
+            return
+        accept = self.headers.get("X-Blockhost-Accept-Eula") == "true"
+        if not accept and not CFG.get("eula_accepted"):
+            self._json(400, {"error": "you must accept the Minecraft EULA to import the server"}, close=True)
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        if (self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1
+                or not re.fullmatch(r"[0-9]{1,12}", lengths[0]) or int(lengths[0]) <= 0):
+            self._json(400, {"error": "the ZIP upload needs a positive Content-Length"}, close=True)
+            return
+        length = int(lengths[0])
+        if length > MAX_SERVER_ZIP_UPLOAD:
+            self._json(413, {"error": "the ZIP upload exceeds the 512 MiB limit"}, close=True)
+            return
+        if not op_start("import server ZIP"):
+            self._json(409, {"error": "another operation is in progress"}, close=True)
+            return
+
+        archive = None
+        started = False
+        error = ""
+        code = 500
+        try:
+            if bds.is_installed(SERVER_DATA):
+                error, code = "Bedrock is already installed. Use Update for this server.", 409
+            else:
+                op_update(step="Receiving Bedrock ZIP")
+                self.connection.settimeout(SERVER_ZIP_UPLOAD_TIMEOUT)
+                with tempfile.NamedTemporaryFile(prefix=".blockhost-import-", suffix=".zip", dir=CFG.data_dir, delete=False) as out:
+                    archive = out.name
+                    received = 0
+                    percent = -1
+                    while received < length:
+                        chunk = self.rfile.read1(min(bds.CHUNK_SIZE, length - received))
+                        if not chunk:
+                            raise EOFError
+                        out.write(chunk)
+                        received += len(chunk)
+                        current = received * 100 // length
+                        if current != percent:
+                            percent = current
+                            op_update(step=f"Receiving Bedrock ZIP ({percent}%)")
+                if accept and not CFG.get("eula_accepted"):
+                    CFG.set(eula_accepted=True)
+                threading.Thread(target=run_install, args=(archive, version), daemon=True).start()
+                started = True
+        except TimeoutError:
+            error, code = "the ZIP upload timed out. Try selecting the file again.", 408
+        except (EOFError, ConnectionError):
+            error, code = "the ZIP upload ended before the complete file arrived", 400
+        except (OSError, RuntimeError):
+            LOG.exception("Could not receive the Bedrock ZIP upload")
+            error = "could not save the ZIP upload. Check disk space and Blockhost's console."
+        finally:
+            if not started:
+                remove_server_upload(archive)
+                op_finish(error)
+        if started:
+            self._json(200, {"ok": True}, close=True)
+        else:
+            self._json(code, {"error": error}, close=True)
 
     def _put(self) -> None:
         url = urlparse(self.path)
@@ -2156,55 +2251,135 @@ class Handler(BaseHTTPRequestHandler):
 # ------------------------------------------------------------ install ---
 
 _LATEST = {"at": 0.0, "v": "", "url": "", "err": ""}
+_LATEST_LOCK = threading.Lock()
 
 
-def latest_cached() -> dict:
-    if time.time() - _LATEST["at"] > 3600:
+def latest_cached(*, force: bool = False) -> dict:
+    if force or time.monotonic() - _LATEST["at"] > 3600 or not _LATEST["at"]:
         try:
             v, url = bds.latest_download()
-            _LATEST.update(v=v, url=url, err="")
+            _LATEST.update(v=v, url=url, err="", at=time.monotonic())
         except Exception as exc:  # noqa: BLE001 (network errors of every kind)
-            _LATEST.update(err=f"could not check for updates: {exc}")
-        _LATEST["at"] = time.time()
+            if isinstance(exc, bds.InstallError):
+                error = str(exc)
+            elif isinstance(exc, (KeyError, TypeError, ValueError)):
+                error = "Version lookup: Minecraft returned invalid download metadata"
+            else:
+                _, detail = bds.network_error(exc)
+                error = f"Version lookup: {detail}"
+            LOG.warning("Bedrock version lookup error=%s: %s", type(exc).__name__, error)
+            _LATEST.update(v="", url="", err=error, at=time.monotonic())
     return dict(_LATEST)
 
 
+def refresh_latest() -> None:
+    try:
+        latest_cached()
+    finally:
+        _LATEST_LOCK.release()
+
+
 def install_state() -> dict:
-    latest = latest_cached()
+    installed = bds.is_installed(SERVER_DATA)
+    unsupported = bds.platform_supported()
+    latest = dict(_LATEST) if installed else {"at": 0.0, "v": "", "err": ""}
+    pending = installed and not unsupported and (not latest["at"] or time.monotonic() - latest["at"] > 3600)
+    if pending and _LATEST_LOCK.acquire(blocking=False):
+        try:
+            threading.Thread(target=refresh_latest, daemon=True).start()
+        except RuntimeError:
+            _LATEST_LOCK.release()
+            LOG.exception("Could not start Bedrock version lookup")
     return {
-        "installed": bds.is_installed(SERVER_DATA),
+        "installed": installed,
         "version": bds.installed_version(SERVER_DATA),
         "latest": latest["v"],
         "latest_error": latest["err"],
+        "latest_pending": pending,
         "eula_accepted": bool(CFG.get("eula_accepted")),
-        "unsupported": bds.platform_supported(),
+        "unsupported": unsupported,
         "eula_url": bds.EULA_URL,
         "privacy_url": bds.PRIVACY_URL,
+        "download_url": bds.DOWNLOAD_PAGE,
     }
 
 
-def run_install() -> None:
+def remove_server_upload(archive: str | None) -> None:
+    if archive is not None:
+        try:
+            os.unlink(archive)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            LOG.exception("Could not clean up the temporary Bedrock ZIP")
+
+
+def start_after_install() -> str:
+    op_update(step="Starting Bedrock server")
+    try:
+        error = SERVER.start(wait_seconds=300)
+    except Exception:  # noqa: BLE001 (includes failures creating the child process)
+        LOG.exception("Could not start the Bedrock server")
+        return "Server startup: could not launch Bedrock. Check Blockhost's console."
+    return f"Server startup: {error}" if error else ""
+
+
+def run_install(archive: str | None = None, version: str = "") -> None:
+    stopped_server = False
+    error = ""
+    fallback = " You can download and import the official ZIP during setup." if not bds.is_installed(SERVER_DATA) else ""
+
+    def stop_before_apply() -> None:
+        nonlocal stopped_server
+        if SERVER.running():
+            op_update(step="Stopping Bedrock server")
+            try:
+                stop_error = SERVER.stop()
+            except Exception as exc:  # noqa: BLE001
+                LOG.exception("Could not stop Bedrock before installation")
+                raise bds.InstallError("Server stop", "could not stop Bedrock. Check Blockhost's console.") from exc
+            if stop_error:
+                raise bds.InstallError("Server stop", stop_error)
+            stopped_server = True
+
+    def progress(pct: int, message: str) -> None:
+        op_update(step=f"{message} ({pct}%)" if pct else message)
+
     try:
         reason = bds.platform_supported()
         if reason:
-            op_finish(reason)
+            error = reason
             return
-        op_update(step="checking the latest version")
-        _LATEST["at"] = 0.0
-        latest = latest_cached()
-        if latest["err"]:
-            op_finish(latest["err"])
-            return
-        was_running = SERVER.running()
-        if was_running:
-            op_update(step="stopping server")
-            SERVER.stop()
-        bds.install(SERVER_DATA, latest["url"], latest["v"],
-                    progress=lambda pct, msg: op_update(step=f"{msg} ({pct}%)"))
-        op_update(step="starting server")
-        op_finish(SERVER.start(wait_seconds=300) or "")
-    except Exception as exc:  # noqa: BLE001
-        op_finish(f"install failed: {exc}")
+        if archive is None:
+            op_update(step="Checking for the latest Bedrock version")
+            with _LATEST_LOCK:
+                latest = latest_cached(force=True)
+            if latest["err"]:
+                error = latest["err"] + "." + fallback
+                return
+            bds.install(SERVER_DATA, latest["url"], latest["v"], progress, before_apply=stop_before_apply)
+        else:
+            bds.install_zip(SERVER_DATA, archive, version, progress, before_apply=stop_before_apply)
+        _STATUS_C.bust()
+        error = start_after_install()
+    except bds.InstallError as exc:
+        error = str(exc)
+        if archive is None and fallback:
+            error += "." + fallback
+        LOG.warning("Bedrock server installation: %s", exc)
+        if stopped_server and not exc.rollback_failed:
+            restart_error = start_after_install()
+            if restart_error:
+                error += f". The previous server also failed to restart. {restart_error}"
+    except Exception:  # noqa: BLE001
+        LOG.exception("Unexpected Bedrock installation error")
+        error = "Bedrock installation encountered an unexpected error. Check Blockhost's console."
+    finally:
+        remove_server_upload(archive)
+        _STATUS_C.bust()
+        _ENV_C.bust()
+        _DASH_C.bust()
+        op_finish(error)
 
 
 def run_power(start: bool) -> None:

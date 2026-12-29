@@ -8,6 +8,14 @@
 
 Keep the console window open while you host. Closing it, or pressing **Ctrl+C** in it, saves the world and stops the server.
 
+## If the server download fails
+
+Blockhost retries interrupted downloads and shows the current attempt on the setup page. The download uses outbound HTTPS. The Windows Firewall prompt for `bedrock_server.exe` applies to players joining after installation. If the download still fails, the Blockhost console shows the download stage, attempt, and how much of the ZIP arrived.
+
+1. Download the Windows ZIP from the [official Bedrock Dedicated Server download page](https://www.minecraft.net/en-us/download/server/bedrock). Keep the original `bedrock-server-<version>.zip` file name and leave the ZIP packed.
+2. On Blockhost's setup page, read the Minecraft EULA and tick the acceptance box if you agree.
+3. Select the file and click **Import server ZIP**. Blockhost validates it, records its version, and starts the server.
+
 ## Connecting
 
 - **Same home network:** in Minecraft, go to **Play → Servers → Add Server**, and enter this PC's local address (run `ipconfig`; look for IPv4 Address, e.g. `192.168.1.20`) with port `19132`.

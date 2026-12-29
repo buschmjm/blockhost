@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import sys
@@ -6,6 +7,8 @@ import textwrap
 import threading
 import time
 import urllib.request
+import zipfile
+from http.server import ThreadingHTTPServer
 
 import pytest
 
@@ -31,6 +34,20 @@ FAKE_BDS = textwrap.dedent('''\
 needs_posix = pytest.mark.skipif(sys.platform == "win32", reason="fake server is a POSIX script")
 
 
+def zip_bytes(files: dict[str, str]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, content in files.items():
+            zf.writestr(name, content)
+    return buf.getvalue()
+
+
+def server_zip(extra=None):
+    from blockhost import bds
+
+    return zip_bytes({bds.EXE: "new-binary", "server.properties": "level-name=default\n", **(extra or {})})
+
+
 def install_fake_server(server_dir: str) -> None:
     os.makedirs(server_dir, exist_ok=True)
     exe = os.path.join(server_dir, "bedrock_server")
@@ -54,10 +71,12 @@ class Client:
         self.base = base
         self.cookie = ""
 
-    def req(self, method: str, path: str, body=None, *, header=True):
-        data = json.dumps(body).encode() if body is not None else None
+    def req(self, method: str, path: str, body=None, *, header=True, headers=None):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode() if body is not None else None
         r = urllib.request.Request(self.base + path, data=data, method=method)
-        r.add_header("Content-Type", "application/json")
+        r.add_header("Content-Type", "application/zip" if isinstance(body, bytes) else "application/json")
+        for key, value in (headers or {}).items():
+            r.add_header(key, value)
         if header:
             r.add_header("X-Blockhost", "1")
         if self.cookie:
@@ -101,3 +120,29 @@ def running_app(tmp_path):
     yield app, Client(f"http://127.0.0.1:{port}"), cfg
     holder["httpd"].shutdown()
     app.SERVER.stop()
+
+
+@pytest.fixture()
+def setup_app(tmp_path, monkeypatch):
+    """Fresh authenticated setup, with no real version lookup or Bedrock process."""
+    from blockhost import app, bds
+    from blockhost.config import Config
+
+    def offline():
+        raise TimeoutError("version lookup is offline")
+
+    cfg = Config(str(tmp_path / "data"))
+    app.configure(cfg)
+    monkeypatch.setattr(app, "_LATEST", {"at": 0.0, "v": "", "url": "", "err": ""})
+    monkeypatch.setattr(app, "OP", {"running": False, "kind": "", "step": "", "error": "", "done_at": 0.0})
+    monkeypatch.setattr(app, "_STATUS_C", app._TTL(3))
+    monkeypatch.setattr(bds, "latest_download", offline)
+    monkeypatch.setattr(app.SERVER, "start", lambda wait_seconds: None)
+    with ThreadingHTTPServer(("127.0.0.1", 0), app.Handler) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield app, Client(f"http://127.0.0.1:{httpd.server_port}"), cfg
+        finally:
+            httpd.shutdown()
+            thread.join()
